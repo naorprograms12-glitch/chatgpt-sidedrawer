@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+URL="https://chatgpt.com"
+CLASS="chrome-chatgpt.com__-Default"
+PROFILE_DIR="$HOME/.local/share/chrome-chatgpt-drawer"
+STATE_FILE="$HOME/.cache/hypr-drawer/chatgpt-state"
+SPECIAL_WS="special:chatgpt-drawer-hidden"
+
+# Margins around the visible drawer
+SIDE_MARGIN=90
+TOP_MARGIN=55
+BOTTOM_MARGIN=45
+
+mkdir -p "$HOME/.cache/hypr-drawer" "$PROFILE_DIR"
+
+notify() {
+  command -v notify-send >/dev/null 2>&1 && notify-send "ChatGPT Drawer" "$1" || true
+}
+
+chrome_cmd() {
+  for cmd in google-chrome google-chrome-stable chromium chromium-browser; do
+    if command -v "$cmd" >/dev/null 2>&1; then
+      echo "$cmd"
+      return 0
+    fi
+  done
+  return 1
+}
+
+get_addr() {
+  hyprctl clients -j | jq -r --arg class "$CLASS" '
+    .[]
+    | select(.class == $class or .initialClass == $class)
+    | .address
+  ' | head -n 1
+}
+
+get_focused_monitor_geometry() {
+  hyprctl monitors -j | jq -r '
+    (map(select(.focused == true))[0] // .[0])
+    | "\(.x) \(.y) \(.width) \(.height)"
+  '
+}
+
+get_active_workspace() {
+  hyprctl activeworkspace -j | jq -r '.name'
+}
+
+window_exists() {
+  local addr="$1"
+  hyprctl clients -j | jq -e --arg addr "$addr" '
+    .[] | select(.address == $addr)
+  ' >/dev/null
+}
+
+open_window_if_needed() {
+  local addr
+  addr="$(get_addr || true)"
+
+  if [[ -n "$addr" && "$addr" != "null" ]]; then
+    echo "$addr"
+    return 0
+  fi
+
+  local chrome
+  chrome="$(chrome_cmd)" || {
+    notify "Chrome/Chromium command not found"
+    exit 1
+  }
+
+  "$chrome" \
+    --user-data-dir="$PROFILE_DIR" \
+    --app="$URL" \
+    >/tmp/chatgpt-drawer-chrome.log 2>&1 &
+
+  for _ in {1..100}; do
+    sleep 0.1
+    addr="$(get_addr || true)"
+    if [[ -n "$addr" && "$addr" != "null" ]]; then
+      echo "$addr"
+      return 0
+    fi
+  done
+
+  notify "Could not find ChatGPT drawer window"
+  exit 1
+}
+
+hide_drawer() {
+  local addr
+  addr="$(get_addr || true)"
+
+  if [[ -z "$addr" || "$addr" == "null" ]]; then
+    echo "hidden" > "$STATE_FILE"
+    exit 0
+  fi
+
+  hyprctl dispatch movetoworkspacesilent "$SPECIAL_WS,address:$addr" >/dev/null 2>&1 || true
+  echo "hidden" > "$STATE_FILE"
+}
+
+show_drawer() {
+  local addr="$1"
+
+  read -r MON_X MON_Y MON_W MON_H < <(get_focused_monitor_geometry)
+
+  WIN_W=$((MON_W - 2 * SIDE_MARGIN))
+  WIN_H=$((MON_H - TOP_MARGIN - BOTTOM_MARGIN))
+
+  VISIBLE_X=$((MON_X + SIDE_MARGIN))
+  VISIBLE_Y=$((MON_Y + TOP_MARGIN))
+
+  ACTIVE_WS="$(get_active_workspace)"
+
+  hyprctl dispatch movetoworkspacesilent "$ACTIVE_WS,address:$addr" >/dev/null 2>&1 || true
+  hyprctl dispatch focuswindow "address:$addr" >/dev/null 2>&1 || true
+
+  hyprctl dispatch setfloating "address:$addr" >/dev/null 2>&1 || true
+  hyprctl dispatch resizewindowpixel "exact $WIN_W $WIN_H,address:$addr" >/dev/null 2>&1 || true
+  hyprctl dispatch movewindowpixel "exact $VISIBLE_X $VISIBLE_Y,address:$addr" >/dev/null 2>&1 || true
+  hyprctl dispatch focuswindow "address:$addr" >/dev/null 2>&1 || true
+
+  echo "visible" > "$STATE_FILE"
+}
+
+mode="${1:-toggle}"
+
+case "$mode" in
+  hide)
+    hide_drawer
+    exit 0
+    ;;
+esac
+
+addr="$(get_addr || true)"
+
+created_now=0
+if [[ -z "$addr" || "$addr" == "null" ]]; then
+  addr="$(open_window_if_needed)"
+  created_now=1
+fi
+
+if ! window_exists "$addr"; then
+  addr="$(open_window_if_needed)"
+  created_now=1
+fi
+
+state="hidden"
+[[ -f "$STATE_FILE" ]] && state="$(cat "$STATE_FILE")"
+
+# If it was just created, always show it immediately on the first key press.
+if [[ "$created_now" == "1" ]]; then
+  show_drawer "$addr"
+  exit 0
+fi
+
+if [[ "$state" == "visible" ]]; then
+  hide_drawer
+else
+  show_drawer "$addr"
+fi
